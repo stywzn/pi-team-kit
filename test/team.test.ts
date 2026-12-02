@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildTeamScript, cleanupTargets, patchesFromHandoff, patternsOverlap, planLanes, roleModels, splitStatus, stashCommand, taskProblems, taskWarnings, validateTasks, worktreeFromHandoff, type TeamPlan, type TeamTask } from "../lib/team.ts";
+import { buildTeamScript, cleanupTargets, patchesFromHandoff, patternsOverlap, planLanes, resourceMentions, roleModels, splitStatus, stashCommand, taskProblems, taskWarnings, validateTasks, worktreeFromHandoff, type TeamPlan, type TeamTask } from "../lib/team.ts";
 import { withAll } from "./fakeruns.ts";
 
 const task = (key: string, files: string[]): TeamTask => ({ key, title: `Task ${key}`, brief: `Do the ${key} change and add a test for it.`, files });
@@ -33,6 +33,34 @@ test("planLanes merges tasks that share files, keeps the rest parallel", () => {
   const lanes = planLanes([task("api", ["src/api/**"]), task("ui", ["web/**"]), task("api-tests", ["src/api/handler.test.ts"]), task("docs", ["README.md"])]);
   assert.deepEqual(lanes.map((l) => l.tasks.map((t) => t.key)), [["api", "api-tests"], ["ui"], ["docs"]]);
   assert.equal(lanes[0].key, "api-plus1");
+});
+
+test("resources: a task that needs a bench declares it in holds; two tasks on one resource never run at once", () => {
+  // validateTasks: holds are normalised, a name that is not kind:name is refused
+  const [held] = validateTasks([{ ...task("bench-a", ["a.py"]), brief: "Run the bench:158 suite against a.py.", holds: [" bench:158 ", "PORT:8080"] }]);
+  assert.deepEqual(held.holds, ["bench:158", "PORT:8080"]);
+  assert.throws(() => validateTasks([{ ...task("bench-a", ["a.py"]), holds: ["bench 158"] }]), /holds.*not a resource name/);
+  // one lane for two tasks on the same bench, and for bench:* over bench:158; different benches stay parallel
+  const withHolds = (key: string, file: string, holds: string[]): TeamTask => ({ ...task(key, [file]), holds });
+  const lanes = planLanes([withHolds("a", "a.py", ["bench:158"]), withHolds("b", "b.py", ["bench:158"]), withHolds("c", "c.py", ["bench:159"])]);
+  const where = (key: string) => lanes.findIndex((l) => l.tasks.some((t) => t.key === key));
+  assert.equal(where("a"), where("b"), "the same bench is one lane");
+  assert.notEqual(where("a"), where("c"), "another bench is another resource");
+  assert.deepEqual(lanes[where("a")].holds, ["bench:158"], "the lane holds what its tasks hold");
+  assert.deepEqual(lanes[where("c")].holds, ["bench:159"]);
+  const star = planLanes([withHolds("a", "a.py", ["bench:158"]), withHolds("d", "d.py", ["bench:*"])]);
+  assert.equal(star.length, 1, "bench:* holds every bench, so nothing else on a bench runs beside it");
+  // the planner's tasks get the same check: a brief that names a bench without holds is refused with the line to add
+  const verify = { cmd: "pytest src/test_a.py -q", expect: "1 passed" };
+  const t2 = { ...task("bench-a", ["src/a.py"]), brief: "Run pytest on the bench:158 suite in src/a.py.", verify };
+  assert.match(taskProblems([t2], [["src/a.py"]], () => true, []).join(), /uses bench:158, but declares no holds\. Add holds: \["bench:158"\]/);
+  assert.deepEqual(taskProblems([{ ...t2, holds: ["bench:158"] }], [["src/a.py"]], () => true, []), [], "declared: nothing to report");
+  assert.deepEqual(taskProblems([{ ...t2, brief: "Read http://example.com/x and note it in src/a.py." }], [["src/a.py"]], () => true, []), [], "a URL is not a resource");
+  // A pytest node id (tests/test_x.py::test_y) is not a resource: that false positive refused ordinary tasks.
+  assert.deepEqual(resourceMentions("pytest tests/test_x.py::test_y -q"), []);
+  assert.deepEqual(resourceMentions("git@github.com:owner/repo.git"), []);
+  assert.deepEqual(resourceMentions("bench:158 port:8080 repo:D:/dev/x bench:*"), ["bench:158", "port:8080", "repo:D:/dev/x", "bench:*"]);
+  assert.deepEqual(taskProblems([{ ...t2, brief: "Fix src/a.py so the case passes.", verify }], [["src/a.py"]], () => true, []), [], "a verify command with a test id needs no holds");
 });
 
 test("cleanupTargets / worktreeFromHandoff read kept worktrees only", () => {

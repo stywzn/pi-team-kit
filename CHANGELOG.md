@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.12.0] - 2026-12-02
+
+Three things real runs kept paying for: another program (Claude Code, a script, CI) could not set pi to work and
+watch it or see what it was doing; two sessions kept fighting over the same bench, port or database, because a
+hold on those was a note in a brief and nothing else; and a pi saying "tested, 39 passed" was the only evidence
+for its own work, so a person or a script had to run it again. Ideas taken from CI runners (a job is a command line, a status file and an exit
+code) and from mcp_agent_mail's file leases (now the same mechanism for everything that only one holder may use).
+
+External control (`ptk job`, Claude Code, scripts, CI):
+- `ptk job start --brief <file> [--name] [--model] [--thinking] [--tools] [--cwd] [--hold r]... [--accept c]... [--force-brief]` starts pi in the background (`--mode json`, a fixed `--session-id`) through a detached watcher and returns; its JSON events are appended to `events.jsonl` while it runs. The prompt reaches pi on stdin, never through a `cmd.exe` command line (a long Chinese brief would be mangled there).
+- The task sheet is checked before anything starts: no acceptance (neither `--accept` nor a "Done when" / "验收" section), an empty sheet or placeholder words ("handle edge cases", "TBD", "酌情") are refused with exit code 2; a named absolute path that does not exist is only a warning (the job may be meant to create it); `--force-brief` starts anyway and records why.
+- After pi exits, the watcher runs the acceptance commands one by one in the job's folder. The verdict comes from their exit codes, not from what pi says: `verdict: pass | fail | no-accept`, and `mismatch: true` when pi claimed it was done and they did not pass. Output goes to `result.json`, together with the claimed work.
+- `ptk job ls [--all]`: id, name, status (running / done / failed / stopped / died), how long, the last action from the event stream (the tool and what it was given), holds and the verdict (`pass`, `fail` or `no-accept`). `died` = no result and no process. `ptk job show <id> [--events N]` shows the sheet, the parameters and each command's result; `ptk job stop <id>` kills the whole process tree (`taskkill /T /F` on Windows) and gives the resources back; `ptk job stop --hold "bench:*"` stops what holds those resources; `ptk job say <id> "<follow-up>"` runs another round with the same session, archives the earlier verdict as `result.<n>.json`, and is refused while the job is still running; `ptk job wait <id>... [--timeout sec]` exits 0 when every verdict passed, 1 otherwise, 124 on timeout.
+- A job whose pi has exited but whose watcher is still running the acceptance commands counts as running, not as died (that gap lasted a few hundred milliseconds and made `wait` report `died` on a job that then finished); `--name` for a readable list; a job's watcher errors land in `watch.err.log` in the job folder.
+- The verdict of an earlier round does not answer the round that is on now: after `ptk job say`, the job counts as running until the new round writes its own verdict (before, `ptk job wait` could answer with the previous round's result). The older verdict is kept as `result.<n>.json`; on Windows the copy is used when a rename is refused (a file that was just written is now and then still locked).
+
+Resources that are not files (bench, port, database):
+- `lib/leases.ts` now stores three kinds in one place: `claim` (files, from `leads claim`), `team-run` (a run's checkout and files) and `resource` (`kind: "resource"`, `resources: string[]`). A resource name is `kind:name` (`bench:158`, `port:8080`, `repo:D:/dev/x`), and `bench:*` holds the whole group; names compare without case. A lease is in force only while its holder's process is alive, so a crashed owner frees its resources.
+- One mechanism for all three entry points: `ptk job start --hold bench:158`, `team_run`'s `holds` (run-wide, plus `holds` on a task), and `leads claim`'s `resources`. Asking for a held resource is refused with who holds it, what for, and until when.
+- Team runs: two tasks naming the same (or a group-overlapping) resource never run at the same time: `planLanes` puts them in one lane, one after the other. A run whose resource is already held is refused before it starts. The run takes the lease as its lead before the first worker starts and releases it at the end, on failure and on abort; a failed spawn gives it back at once. Workers are told which resources the lane and the run hold alone.
+- The planner and worker prompts say a bench, a port or a database must be declared in `holds`; the code checks it (a task that talks about a resource without declaring it is refused with the line to add), so a missing declaration is caught instead of becoming a mysterious failure two lanes later. A worker that cannot find a resource must say so, never guess.
+- `ptk leads` and `leads list` show file leases and resource leases together, with the holder and the reason.
+
 ## [0.11.0] - 2026-11-22
 
 From what still cost the most time in real runs: information that never reached the workers (or the lead), one stuck point (a broken test, a service that is down) hit by every lane, sessions overwriting each other's files, unverified changes by the lead, and handovers between lead sessions. Ideas taken from mcp_agent_mail (file leases, read/ack receipts, threads), Claude Code agent teams (one writer per file, notify when idle, stop long back-and-forth), beads (a ready list across sessions), Anthropic's long-running harness (progress recorded by code, a smoke test when a session takes over) and circuit breakers keyed by the failure.
