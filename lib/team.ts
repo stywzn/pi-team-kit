@@ -12,6 +12,12 @@ export interface TeamTask {
   /** Paths or globs this task owns. Two tasks that share any path end up in the same lane. */
   files: string[];
   /**
+   * Resources outside the repo this task needs alone: a bench, a port, a database, a service ("bench:158",
+   * "port:8080", "repo:D:/dev/x"; "bench:*" for a whole group). Two tasks that name the same resource end up in
+   * the same lane, and the run takes a resource lease on them so no other lane, session or ptk job uses them.
+   */
+  holds?: string[];
+  /**
    * Keys of tasks that must be done first. Every worker branches from HEAD and cannot see another lane's
    * changes, so a task and what it depends on run in one lane, in dependency order.
    */
@@ -29,6 +35,8 @@ export interface Lane {
   key: string;
   tasks: TeamTask[];
   files: string[];
+  /** Resources this lane holds alone (the tasks' holds, merged). */
+  holds?: string[];
   /** Lanes whose change this one needs: it starts once they are merged, from the integration branch. */
   after?: string[];
 }
@@ -55,6 +63,8 @@ export interface TeamPlan {
   maxLanes?: number;
   /** Rules for every task, copied word for word to each worker and verifier (e.g. unique test data, cleanup in teardown). */
   constraints?: string[];
+  /** Resources the whole run holds alone (bench:158, port:8080): no lane beyond the ones that name them may use them. */
+  holds?: string[];
   /**
    * The merge queue: a branch and its worktree (outside the repo) that each lane is merged into as soon as it passes,
    * one at a time, with the full gate run on the combined code before the commit (bin/merge-lane.mjs does the apply).
@@ -79,6 +89,46 @@ export interface TeamPlan {
 }
 
 const KEY = /^[a-z0-9][a-z0-9-]{0,30}$/;
+
+/** How many resources one task or lane may hold. */
+export const MAX_TASK_HOLDS = 8;
+
+/** A resource name: "kind:name", letters, digits, . _ - in the kind; a trailing * is the whole group ("bench:*"). */
+export const RESOURCE_NAME = /^[a-z0-9][a-z0-9._-]*:[^\s]+$/i;
+
+/**
+ * Two resource names refer to the same thing: the same name, or one of them is the whole group ("bench:*" holds
+ * every bench). Two different benches do not collide. Compared without case: a machine's resource names are words.
+ */
+export function resourceConflicts(a: string, b: string): boolean {
+  const x = String(a ?? "").trim().toLowerCase();
+  const y = String(b ?? "").trim().toLowerCase();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const group = (s: string) => (s.endsWith(":*") ? s.slice(0, -1) : undefined);
+  const gx = group(x);
+  const gy = group(y);
+  if (gx !== undefined && y.startsWith(gx)) return true;
+  if (gy !== undefined && x.startsWith(gy)) return true;
+  return false;
+}
+
+const NOT_A_RESOURCE = new Set(["http", "https", "ssh", "git", "file", "mailto", "ws", "wss", "data", "tel"]);
+
+/**
+ * Resources a text names: "bench:158" in a brief, an acceptance command or a constraint. Used to refuse a task that
+ * talks about a bench (or a port, a database) without declaring holds: two lanes on one bench is what breaks runs.
+ */
+export function resourceMentions(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of String(text ?? "").matchAll(/(?<![\w.@/:*-])([A-Za-z][A-Za-z0-9_-]{1,20}):(?![\s:])([^\s,;)\]"']+)/g)) {
+    const kind = m[1];
+    const name = m[2];
+    if (NOT_A_RESOURCE.has(kind.toLowerCase())) continue; // a URL, a file scheme
+    out.add(`${kind}:${name}`);
+  }
+  return [...out].slice(0, 8);
+}
 
 export function normalizePath(p: string): string {
   return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
@@ -121,6 +171,11 @@ export function validateTasks(tasks: TeamTask[], maxTasks = 12): TeamTask[] {
       else out.verify = { cmd, expect };
     }
     const strings = (v: unknown, max: number) => (Array.isArray(v) ? v.map((s) => String(s).trim()).filter(Boolean).slice(0, max) : []);
+    const holds = [...new Set(strings(t.holds, MAX_TASK_HOLDS))];
+    for (const h of holds)
+      if (!RESOURCE_NAME.test(h))
+        problems.push(`${at}.holds: "${h}" is not a resource name: use "kind:name" (bench:158, port:8080, repo:D:/dev/x) and a trailing * for a whole group (bench:*)`);
+    if (holds.length) out.holds = holds;
     if (strings(t.caseIds, 50).length) out.caseIds = strings(t.caseIds, 50);
     if (strings(t.uses, 20).length) out.uses = strings(t.uses, 20);
     return out;
@@ -194,6 +249,12 @@ export function taskProblems(tasks: TeamTask[], rawFiles: string[][], exists: (r
       out.push(`${t.key}: the brief does not say where the change goes. Name the file (and the function or section) from its files: ${t.files.slice(0, 3).join(", ")}.`);
     const vague = VAGUE_BRIEF.exec(t.brief);
     if (vague) out.push(`${t.key}: "${vague[0]}" leaves the worker guessing. Say exactly what to do, or leave it out.`);
+    // A bench, a port, a database: two tasks on one of them run into each other, so it has to be declared.
+    const mentioned = resourceMentions(`${t.brief} ${t.verify?.cmd ?? ""}`);
+    if (mentioned.length && !(t.holds ?? []).length)
+      out.push(
+        `${t.key}: the task uses ${mentioned.slice(0, 3).join(", ")}, but declares no holds. Add holds: ["${mentioned[0]}"] so no other lane, session or ptk job uses it at the same time (a whole group: "${mentioned[0].split(":")[0]}:*").`,
+      );
     (rawFiles[i] ?? []).forEach((raw, j) => {
       const f = t.files[j];
       if (!f || /^\.[\\/]/.test(String(raw).trim())) return;
@@ -272,7 +333,11 @@ export function planLanes(tasks: TeamTask[], maxLanes = Infinity, depsInOneLane 
   const dep = (a: TeamTask, b: TeamTask) => Boolean(a.dependsOn?.includes(b.key));
   for (let i = 0; i < tasks.length; i++)
     for (let j = i + 1; j < tasks.length; j++)
-      if (tasks[i].files.some((a) => tasks[j].files.some((b) => patternsOverlap(a, b))) || (depsInOneLane && (dep(tasks[i], tasks[j]) || dep(tasks[j], tasks[i]))))
+      if (
+        tasks[i].files.some((a) => tasks[j].files.some((b) => patternsOverlap(a, b))) ||
+        (tasks[i].holds ?? []).some((a) => (tasks[j].holds ?? []).some((b) => resourceConflicts(a, b))) ||
+        (depsInOneLane && (dep(tasks[i], tasks[j]) || dep(tasks[j], tasks[i])))
+      )
         parent[find(j)] = find(i);
   const groups = new Map<number, TeamTask[]>();
   tasks.forEach((t, i) => {
@@ -297,10 +362,12 @@ export function planLanes(tasks: TeamTask[], maxLanes = Infinity, depsInOneLane 
   return list.map((group, i) => {
     const ordered = dependencyOrder(group);
     const after = [...new Set(group.flatMap((t) => (t.dependsOn ?? []).map((d) => laneOf.get(d)).filter((j): j is number => j !== undefined && j !== i)))].map((j) => keyOf(list[j]));
+    const holds = [...new Set(ordered.flatMap((t) => t.holds ?? []))];
     return {
       key: keyOf(group),
       tasks: ordered,
       files: [...new Set(ordered.flatMap((t) => t.files))],
+      ...(holds.length ? { holds } : {}),
       ...(after.length ? { after } : {}),
     };
   });
@@ -362,6 +429,7 @@ export const PLAN_SCHEMA = {
           title: { type: "string" },
           brief: { type: "string" },
           files: { type: "array", items: { type: "string" } },
+          holds: { type: "array", items: { type: "string" }, description: "Resources this task needs alone: bench:158, port:8080, repo:D:/dev/x (bench:* for a whole group). Two tasks naming the same resource run one after the other, never at the same time." },
           dependsOn: { type: "array", items: { type: "string" } },
           verify: { type: "object", properties: { cmd: { type: "string" }, expect: { type: "string" } }, required: ["cmd", "expect"] },
           caseIds: { type: "array", items: { type: "string" } },
@@ -433,6 +501,18 @@ function numbered(fs) { return (fs || []).map(function (f, i) { return (i + 1) +
 function forLead(output) { return String(output || "").replace(/(^|\n)Evidence:[\s\S]*?(?=\nConcerns:|$)/i, "\n").trim(); }
 function blockedReport(w) { return /(^|\n)\s*Status:\s*BLOCKED\b/i.test(String((w && w.output) || "")); }
 function owned(lane) { return lane.files.map(function (f) { return "- " + f; }).join("\n"); }
+// The resources this lane holds alone: nobody else may use them while it runs.
+function laneHolds(lane) {
+  return (lane.holds && lane.holds.length)
+    ? "\nResources this lane holds alone (no other lane, session or ptk job may use them while you work): " + lane.holds.join(", ") + ". Use only these, and do not start anything else on them.\n"
+    : "";
+}
+// The resources the whole run holds alone (the lead took a lease on them before the run started).
+function runHolds() {
+  return (PLAN.holds && PLAN.holds.length)
+    ? "\nResources this whole run holds alone (no other lane, session or ptk job may use them while you work): " + PLAN.holds.join(", ") + ". Use only the ones your own task needs, and do not start anything else on them.\n"
+    : "";
+}
 function runDir(r) { return (r && r.artifactPaths && r.artifactPaths[0]) || ""; }
 ${ENV_FAILURE_JS}
 // What a worker found that the lead should know beyond its task (root causes, environment facts, workarounds,
@@ -607,7 +687,9 @@ function lanesFor(tasks) {
   function find(i) { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; }
   function dep(a, b) { return (a.dependsOn || []).indexOf(b.key) >= 0; }
   for (var i = 0; i < tasks.length; i++) for (var j = i + 1; j < tasks.length; j++)
-    if (tasks[i].files.some(function (a) { return tasks[j].files.some(function (b) { return overlap(a, b); }); }) || (together && (dep(tasks[i], tasks[j]) || dep(tasks[j], tasks[i])))) parent[find(j)] = find(i);
+    if (tasks[i].files.some(function (a) { return tasks[j].files.some(function (b) { return overlap(a, b); }); }) ||
+        (tasks[i].holds || []).some(function (a) { return (tasks[j].holds || []).some(function (b) { return RESOURCE_CONFLICTS(a, b); }); }) ||
+        (together && (dep(tasks[i], tasks[j]) || dep(tasks[j], tasks[i])))) parent[find(j)] = find(i);
   var groups = [], index = {};
   tasks.forEach(function (t, i) { var r = find(i); if (!(r in index)) { index[r] = groups.length; groups.push([]); } groups[index[r]].push(t); });
   while (groups.length > Math.max(1, PLAN.maxLanes || Infinity)) {
@@ -622,7 +704,9 @@ function lanesFor(tasks) {
   return groups.map(function (g, gi) {
     var ordered = depOrder(g);
     var files = []; ordered.forEach(function (t) { t.files.forEach(function (f) { if (files.indexOf(f) < 0) files.push(f); }); });
+    var holds = []; ordered.forEach(function (t) { (t.holds || []).forEach(function (h) { if (holds.indexOf(h) < 0) holds.push(h); }); });
     var lane = { key: keyOf(g), tasks: ordered, files: files };
+    if (holds.length) lane.holds = holds;
     var after = laneEdges(g, gi, laneOf).map(function (j) { return keyOf(groups[j]); });
     if (after.length) lane.after = after;
     return lane;
@@ -677,6 +761,8 @@ function cleanTasks(raw) {
     var files = (Array.isArray(t.files) ? t.files : []).map(norm).filter(function (f) { return f && f.charAt(0) !== "/" && f.split("/").indexOf("..") < 0; });
     // No ownership given: assume it may touch anything, so it shares a lane with everything.
     var task = { key: key, title: String(t.title || key).slice(0, 120), brief: String(t.brief || t.title || ""), files: files.length ? files : ["**"] };
+    var holds = strings(t.holds, 8).filter(function (h) { return /^[a-z0-9][a-z0-9._-]*:[^\s]+$/i.test(h); });
+    if (holds.length) task.holds = holds;
     if (t.verify && String(t.verify.cmd || "").trim()) task.verify = { cmd: String(t.verify.cmd).trim().slice(0, 500), expect: String(t.verify.expect || "").trim().slice(0, 300) };
     var cases = strings(t.caseIds, 50), uses = strings(t.uses, 20);
     if (cases.length) task.caseIds = cases;
@@ -690,6 +776,21 @@ function cleanTasks(raw) {
   });
 }
 function strings(v, max) { return (Array.isArray(v) ? v : []).map(function (s) { return String(s).trim(); }).filter(Boolean).slice(0, max); }
+// Resources a text names (the same rule as resourceMentions() in lib/team.ts): a bench, a port, a database.
+function resourceMentions(text) {
+  var out = [], skip = { http: 1, https: 1, ssh: 1, git: 1, file: 1, mailto: 1, ws: 1, wss: 1, data: 1, tel: 1 };
+  var re = /(?<![\w.@/:*-])([A-Za-z][A-Za-z0-9_-]{1,20}):(?![\s:])([^\s,;)\]"']+)/g, m;
+  while ((m = re.exec(String(text || "")))) {
+    var kind = m[1];
+    if (skip[kind.toLowerCase()]) continue;
+    var r = kind + ":" + m[2];
+    if (out.indexOf(r) < 0) out.push(r);
+  }
+  return out.slice(0, 8);
+}
+// The same rule as resourceConflicts() in lib/team.ts: the same name, or one of them is a whole group ("bench:*").
+var RESOURCE_CONFLICTS = ${resourceConflicts.toString()};
+function resourceMentionsOf(t) { return resourceMentions((t.brief || "") + " " + ((t.verify && t.verify.cmd) || "")); }
 // taskProblems() in lib/team.ts without the file system (the workflow has none): a check per task, a brief that
 // says where, no placeholders.
 var VAGUE = ${VAGUE_BRIEF.toString()};
@@ -704,6 +805,9 @@ function planProblems(tasks) {
       out.push(t.key + ": the brief does not say where the change goes. Name the file (and the function or section) from its files: " + t.files.slice(0, 3).join(", ") + ".");
     var v = VAGUE.exec(t.brief);
     if (v) out.push(t.key + ': "' + v[0] + '" leaves the worker guessing. Say exactly what to do, or leave it out.');
+    var mentioned = resourceMentionsOf(t);
+    if (mentioned.length && !(t.holds || []).length)
+      out.push(t.key + ": the task uses " + mentioned.slice(0, 3).join(", ") + ", but declares no holds. Add holds: [\"" + mentioned[0] + "\"] so no other lane, session or ptk job uses it at the same time.");
   });
   return out;
 }
@@ -713,13 +817,14 @@ function planTask() {
     "At most " + PLAN.maxTasks + " tasks; up to " + (PLAN.maxLanes || 4) + " run in parallel, each in its own git worktree. " +
     (PLAN.gate ? "Every task's result must pass " + JSON.stringify(PLAN.gate) + ". " : "") +
     "Give each task a verify command that proves it alone (one test file or test id) and what it prints when done. " +
+    "A task that needs a bench, a port, a database or another resource outside the repo declares it in holds (bench:158, port:8080, bench:* for a group); two tasks on one resource never run at the same time. " +
     "Return tasks, constraints (rules every task follows; empty if none), questions (only blocking ones; empty when you can proceed) and notes.";
 }
 
 function workTask(lane) {
   return "You are one worker in a team run. Overall goal: " + PLAN.goal + "\n\n" +
     "Your tasks" + (lane.tasks.some(function (t) { return t.dependsOn && t.dependsOn.length; }) ? " (in this order: later ones build on earlier ones)" : "") + ":\n" + taskList(lane) + rules() + "\n\n" +
-    "Files you own (edit only these; new files only inside them):\n" + owned(lane) + "\n" + laneResources(lane) + "\n" +
+    "Files you own (edit only these; new files only inside them):\n" + owned(lane) + "\n" + laneHolds(lane) + runHolds() + laneResources(lane) + "\n" +
     (PLAN.knownFailure ? "The gate already fails on the unchanged code, before any change (this run is meant to fix that):\n" + clip(PLAN.knownFailure, 1500) + "\nIf your task is not about these failures, leave them alone: they are not caused by you.\n\n" : "") +
     (PLAN.broadcast && lanes.length > 1 ? "If you find something the other lanes need right now (an environment fact such as a port that is taken, or an interface they call that you changed), tell them once with tell_lanes. Only for that, at most once.\n" : "") +
     "Rules: other workers are editing other files in parallel. If you must touch a file you do not own, or the brief is ambiguous, " +

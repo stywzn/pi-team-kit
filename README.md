@@ -28,6 +28,8 @@
 | 想交代完就走，回来看结果（像 CI/CD） | 确认之后全程无人看守：worker 的问题主会话自己答，小决定取保守方案并记下来；跑完自动合并、跑测试、写 CI 风格的报告，再弹桌面通知 |
 | 换一个主会话接着干 | 每次团队运行的简报、进度、结果都记在状态文件里（不在仓库里，不弄脏工作区）；每轮结束代码还记下哪些检查真跑过、结果如何，哪些改动之后没再验证。新会话打开时会提示，输入 `/continue` 接手：代码先跑一次冒烟测试，把"已验证"和"只是声称"分开列出来，再带上决策账本；先核对现状、等你确认，再动手。会话太长时 `/handoff <下一步>` 生成交接简报并开新会话 |
 | 上下文越用越长，又慢又贵还变笨 | 按角色设上下文预算：主会话 160k、规划员 80k、worker 120k、审查员 60k（大窗口模型也按这个算）。主会话在空闲时压缩，压缩两次后建议 `/handoff`；规划员、worker、审查员每个任务都是新会话，`ptk caps` 还能按角色给模型设窗口上限 |
+| Claude Code、脚本、CI 想指挥 pi 干活，又要能查进度、追问、叫停 | `ptk job`：任务单（做什么、完成的验收命令）写成一个文件，后台起 pi 跑，事件流边跑边写盘，结束后逐条跑验收命令，**结论由验收命令定**，不是 pi 自己说"完成了"（它说完成、验收不过会标 `mismatch`）。`ptk job ls` 看状态、耗时、最后一步在干嘛；`show` 看全过程；`say` 用同一个会话追问；`stop` 连它起的进程一起杀；`wait` 适合 CI（0 通过 / 1 不过 / 124 超时）。任务单没写验收、或满是"处理边界情况"这类空话，直接拒绝启动（`--force-brief` 可以硬来并记下原因）。长中文提示词走 stdin 或文件，不经过 `cmd.exe` |
+| 两个会话/任务同时用同一台台架、同一个端口、同一个库，互相踢断 | 非文件资源的独占也走租约（`lib/leases.ts`，`kind: "resource"`）：`ptk job start --hold bench:158`、`team_run` 的 `holds`、主会话 `leads claim --resources` 用的是同一套。`bench:*` 是整组通配；同一资源上的两个任务不会并行，被占时拒绝并说明谁占着、为什么；`ptk leads` / `ptk job ls` / `leads list` 能看到文件和资源租约。租约只在持有者的进程活着时有效，进程没了自动失效 |
 | 多个 pi 会话分不清谁在干嘛 | 终端标题显示「会话名 · 目录」（第一句话自动当会话名），运行中前面带 ●；跑完超过 30 秒弹桌面通知（WSL/Windows、macOS、Linux 都支持，tmux 里也能弹） |
 | 几个主会话各做相关的一块（如前端、后端），互相不知道对方改了什么 | 主会话之间自动互相可见：`leads` 工具看谁在线、各自状态，A 改完告诉 B（`update=true` 时 B 会被叫醒去改自己的代码、文档和状态，再回 A 一句）。消息有回执（还在收件箱 / 已读 / 已回复），同样的话不重复发，一个话题来回超过 6 条就停下交给人；`leads await` 等对方忙完通知一次；`leads task` 让 B 的任务挂在 A 的任务后面，A 做完 B 马上收到。A 要改 B 最近 30 分钟改过的文件，会先被拦下，告诉 B 之后才放行。人用 `/leads`（或 shell 里 `ptk leads`）看全局。只靠本机的几个文件，没有后台进程 |
 | 做完一类任务（如用例自动化），下次同类任务又从头摸索 | `/harvest <名字>`：从这次项目的真实记录（你的纠正、失败、审查员打回的原因、通过的检查）整理出一份 playbook，存成 skill。下次同类任务主会话自动读它，开工前问它列的问题，按它的步骤做，它的"完成标准"直接当门禁。代码强制写短：每条一行，每节有上限，满了只能替换或删掉；之后的修改只改单行，不整篇重写 |
@@ -107,6 +109,39 @@ node ~/.pi/agent/git/github.com/stywzn/pi-team-kit/bin/ptk.ts demo
 没有单独的"监控会话"：完成通知、进度展示由 pi-subagents 的运行时完成，worker 是不是真在干活由本包在 worker 自己的会话里用代码判断（见上表），都不花模型的 token，也不会跑偏。也没有让人去和子会话对话：信息向下靠 brief 和自动注入的环境信息，向上靠结构化结果（改了哪些文件、跑了哪些检查、审查结论）。
 
 思路上参考了 Lauren Tan（poteto）的 pstack：验收要有运行时证据（这里是宿主机执行的测试命令），把反复纠正的错误变成检查（`retro` skill），按任务类型选作业手册（规划员的 bug fix / feature / refactor / 测试 / 性能 五种写法），不同模型互相审查，每次改动后重新检查（每轮返工都换一个全新的审查员）。
+
+## 外部指挥 pi（Claude Code、脚本、CI）
+
+`ptk job` 让不是 pi 的程序也能指挥 pi：起任务、看进度、追问、叫停、等结果。不用开 pi 的会话，也不用装别的东西。
+
+先写任务单（要做什么 + 怎么算完成），再起：
+
+```bash
+# task.txt
+#   修掉 calc.py 的除法：除数为 0 时抛 ValueError，不是崩掉
+#   Done when: python -m unittest test_calc -k zero -q 通过
+ptk job start --brief task.txt --name div-fix --cwd D:/dev/x --accept "python -m unittest -q"
+```
+
+`--brief` 必须给（也可以是 `Done when:` / `验收标准:` 段，二者有一个即可）。后面可选：`--name`（ls 里看得懂）、`--model`、`--thinking`、`--tools`、`--cwd`、`--hold bench:158`（独占资源，可多个）、`--accept "<命令>"`（可多个，每条都要过）、`--force-brief`。任务单里点名的绝对路径不存在只警告（任务本来可能要创建它）。
+
+| 命令 | 作用 |
+|---|---|
+| `ptk job start --brief <文件> ...` | 后台起 pi（`--mode json`，固定 session id），prompt 走 stdin/文件 |
+| `ptk job ls [--all]` | 每个任务：id、名字、状态（running / done / failed / stopped / died）、耗时、**事件流里最后一步在干嘛**（哪个工具、什么命令）、hold、结论（pass / fail / no-accept） |
+| `ptk job show <id> [--events N]` | 任务单、参数、每条验收命令的结果和最后几行输出；`--events` 看 pi 最近的动作 |
+| `ptk job say <id> "<追问>"` | 同一个 pi 会话接着做（`--session-id` 不变），旧的结论存成 `result.<n>.json`；还在跑时拒绝，先 `wait` 或 `stop` |
+| `ptk job stop <id>` / `ptk job stop --hold "bench:*"` | 杀进程树（Windows 用 `taskkill /T /F`），并释放它的资源 |
+| `ptk job wait <id>... [--timeout 秒]` | 等到有结论：全部通过退出 0，有不过的 1，超时 124 |
+
+每个任务一个目录（`~/.pi/agent/ptk/jobs/<id>/`）：`job.json`（起任务时的参数）、`prompt-1.txt`（pi 实际收到的提示词）、`events.jsonl`（pi 的 JSON 事件流，边跑边写）、`result.json`（结论：pi 自称完成的内容、每条验收命令的退出码和输出、`verdict`、`mismatch`）、`watch.err.log`（看护进程的报错，为空就是没事）。
+
+几条设计上的取舍：
+
+- **结论不看 pi 说什么**：`verdict` 只由验收命令的退出码决定。pi 说做完了、命令却说不过，`mismatch: true` —— 这正是要发现的情况。
+- **没验收就没有结论**：`--accept` 为空、任务单里也没有验收段，任务照跑，但 `verdict: no-accept`，`wait` 退出 1：没有验收的"完成"不能算通过。
+- **看护进程独立于命令行**：`start` 只是把看护进程丢出去就退出，关掉终端不影响任务。跑完了看护进程自己写 `result.json`。
+- **pi 退出、验收还在跑的那几秒**算 still running（看护进程活着），不是 died。
 
 ## 配置
 

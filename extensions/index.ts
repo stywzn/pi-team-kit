@@ -82,11 +82,12 @@ import { detectEnv, formatEnv, realProbe, which, type EnvFacts, type Probe } fro
 import { applyRemember, factFilePath, factStatus, formatFacts, readFactFile, writeFactFile, type CheckedFact, type RememberInput, type Scope } from "../lib/facts.ts";
 import { classifyCommand, commandTimeoutSec, sleepSeconds, gatePreflight, inspectBash, looksLikeTimeout, looksUnrunnable, NON_INTERACTIVE_ENV, resolveTimeout, trimPassingTest, withCi, type Pitfall } from "../lib/guard.ts";
 import { PLAIN_TALK_RULES, unexplainedAcronyms } from "../lib/plain.ts";
-import { buildTeamScript, cleanupTargets, integrationGate, parseWorktreeList, patchesFromHandoff, pathKey, patternsOverlap, planLanes, planWorktreeCleanup, resolveTeamRepo, roleModels, splitStatus, stashCommand, taskProblems, taskWarnings, THINKING_LEVELS, validateTasks, worktreeFromHandoff, type TeamTask } from "../lib/team.ts";
+import { buildTeamScript, cleanupTargets, integrationGate, parseWorktreeList, patchesFromHandoff, pathKey, patternsOverlap, planLanes, planWorktreeCleanup, RESOURCE_NAME, resourceConflicts, resolveTeamRepo, roleModels, splitStatus, stashCommand, taskProblems, taskWarnings, THINKING_LEVELS, validateTasks, worktreeFromHandoff, type TeamTask } from "../lib/team.ts";
 import { addTool, discoverTools, formatToolList, toolArgv, type ToolEntry } from "../lib/toolbox.ts";
 import { buildNotification, compactThreshold, detectRole, REVIEWER_MARKER, sessionNameFrom, SUBWORKER_MARKER, terminalTitle, type SessionRole } from "../lib/session.ts";
 import { ageText, continuationMessage, findRunId, leadStatePath, readLeadState, updateLeadState, writeLeadState, type TakeoverFacts } from "../lib/lead.ts";
-import { checkoutKey, claimConflicts, DEFAULT_LEASE_MIN, formatLease, leaseBlockReason, leaseConflict, leaseDir, MAX_LEASE_MIN, newLease, readLeases, removeLeases, writeLease, type Lease } from "../lib/leases.ts";
+import { checkoutKey, claimConflicts, DEFAULT_LEASE_MIN, DEFAULT_RESOURCE_LEASE_MIN, formatLease, leaseBlockReason, leaseConflict, leaseDir, MAX_LEASE_MIN, newLease, newResourceLease, readLeases, removeLeases, resourceLeaseConflicts, writeLease, type Lease } from "../lib/leases.ts";
+import { runningJobOwners } from "../lib/jobs.ts";
 import { SeenFiles } from "../lib/stale.ts";
 import { addTask, finishTask, formatTasks, pruneTasks, readTasks, readyMessage, taskState } from "../lib/xtasks.ts";
 import { appendBroadcast, BROADCAST_LIMITS, broadcastNote, newBroadcasts, readBroadcasts } from "../lib/broadcast.ts";
@@ -361,12 +362,15 @@ export default function piTeamKit(pi: ExtensionAPI) {
     }
     if (role === "lead" && lb.name) {
       const peers = peersSection(liveCards(), lb.name, Date.now(), homedir());
-      const held = liveLeases().filter((l) => l.owner !== lb.owner);
+      const others = liveLeases().filter((l) => l.owner !== lb.owner);
+      const held = others.filter((l) => l.kind !== "resource");
+      const heldResources = others.filter((l) => l.kind === "resource");
       if (peers)
         sections["leads"] =
           peers +
           (state.config.leads.leases ? " Before changing files another lead may also be changing, claim them with leads claim; release them when done." : "") +
-          (held.length ? `\nFiles other leads claimed (your edits of them are refused until released):\n${held.slice(0, 10).map((l) => `- ${formatLease(l)}`).join("\n")}` : "");
+          (held.length ? `\nFiles other leads claimed (your edits of them are refused until released):\n${held.slice(0, 10).map((l) => `- ${formatLease(l)}`).join("\n")}` : "") +
+          (heldResources.length ? `\nResources in use (a bench, a port, a database: nobody else may use them at the same time):\n${heldResources.slice(0, 6).map((l) => `- ${formatLease(l)}`).join("\n")}` : "");
       // This lead's tasks on the board and what they wait for (leads task / done), so a waiting one is not forgotten.
       try {
         const all = readTasks(lb.dir);
@@ -1190,6 +1194,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
     brief: Type.String({ description: "Self-contained instructions, not a design document: what to change, where, and the check that proves it is done. The worker sees nothing else." }),
     files: Type.Array(Type.String(), { description: "Paths or globs this task owns, relative to the repo root (in a monorepo: app/docs/x.md, not docs/x.md). Tasks sharing a path run in one lane." }),
     dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Keys of tasks whose result this one needs (it runs or builds on their code). It starts once they are merged, from the run branch, so it sees their change (with team.mergeQueue off: it runs in their lane, after them)." })),
+    holds: Type.Optional(Type.Array(Type.String(), { description: "Resources this task needs alone, outside the repo: bench:158, port:8080, repo:D:/dev/x (bench:* for a whole group). Two tasks naming the same resource never run at the same time. Pass the run-wide ones in team_run's holds too when every task uses them: the run takes a lease on those, so another session or a ptk job asking for them is refused." })),
     verify: Type.Optional(
       Type.Object(
         { cmd: Type.String({ description: "focused command, e.g. pytest tests/test_login.py::test_lock -q" }), expect: Type.String({ description: 'what it prints when done, e.g. "1 passed"' }) },
@@ -1361,6 +1366,8 @@ export default function piTeamKit(pi: ExtensionAPI) {
   // by filling in docs and code the workers were changing, and the two overwrote each other. Other leads are held off
   // by the run's leases. Released by team_integrate, or when the run ends with nothing to integrate.
   let runLock: { root: string; until: number } | undefined;
+  /** The resource lease this lead's current team run holds (bench:158, ...): given back when the run ends. */
+  let runResourceLeaseId: string | undefined;
   const lockedRoot = (abs: string): string | undefined => {
     if (!runLock) return undefined;
     if (Date.now() > runLock.until) {
@@ -1412,7 +1419,11 @@ export default function piTeamKit(pi: ExtensionAPI) {
     if (runLock && pathKey(runLock.root) === pathKey(root)) runLock = undefined;
     if (!lb.name) return;
     try {
-      removeLeases(leaseDir(lb.dir), lb.owner, (l) => l.kind === "team-run" && l.repo === repoKey(root));
+      // The resources the run held are given back by their id: a resource the lead claimed for itself
+      // (leads claim --resources) is not the run's and stays held until the lead releases it.
+      const runLeaseId = runResourceLeaseId;
+      runResourceLeaseId = undefined;
+      removeLeases(leaseDir(lb.dir), lb.owner, (l) => (l.kind === "team-run" && l.repo === repoKey(root)) || (l.kind === "resource" && !!runLeaseId && l.id === runLeaseId));
     } catch {
       /* a lease left behind expires with the run's deadline */
     }
@@ -1446,6 +1457,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
     promptGuidelines: [
       "Before team_run, settle the brief with the user: goal, doneWhen (the checks that prove it), outOfScope and your assumptions. Ask about anything unclear and wait; team_run shows the brief to the user for confirmation.",
       "The user often names a project by a keyword, not a path: find its folder yourself, pass it as repo, and say which folder you picked in the brief.",
+      'A task that needs a bench, a port, a database or another resource outside the repo must say so: holds: ["bench:158"] on the task, or holds on team_run for what the whole run needs. Two tasks naming one resource run one after the other, never at the same time, and a run whose resource is already held by another session or a ptk job is refused with who holds it.',
       "For a small, clear goal (one to three tasks whose files you already know), pass tasks yourself: it skips the planner run. Each task needs a verify command and what it prints when done (team_run refuses tasks without one), a brief that names the file and function to change, and paths relative to the repo root; for test automation also caseIds, and rules every task follows in constraints. Leave tasks out for anything larger or unclear.",
       "Leave gate out unless the detected test command is wrong. Do not work around the environment in it: workers' worktrees already have the project's virtualenv active and its ignored local files (.env) copied, and each lane runs only its own test files with a plain test command (a compound command runs whole in every lane).",
       "Once a team run is confirmed it runs unattended: the user may be away. Never wait for the user during it. Answer workers' supervisor questions yourself from the brief and the code; when a product decision is truly needed, take the conservative option and record it for the final report.",
@@ -1463,6 +1475,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
       repo: Type.Optional(Type.String({ description: "Path of the project's git repository, when this session was started in another folder" })),
       digests: Type.Optional(Type.Array(Type.String(), { description: "Topics of reader digests (digest tool) to hand to the planner and workers, so they skip reading the same material again" })),
       constraints: Type.Optional(Type.Array(Type.String(), { maxItems: 10, description: "Rules every task follows, given word for word to each worker and verifier (e.g. each test creates its own uniquely named data and cleans up in teardown; no sleeps)" })),
+      holds: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Resources this run needs alone: bench:158, port:8080, repo:D:/dev/x (bench:* for a whole group). The run takes a lease on them for as long as it goes: another session or a ptk job asking for one is refused, and the run is refused when they are already taken." })),
       baseline: Type.Optional(Type.Boolean({ description: "false only when the goal is to fix failures the gate already has on the unchanged code. The full gate runs once on the unchanged code before any worker starts; a failure there stops the run (every lane would hit it). With false the failures go to the workers as known instead, but an environment problem (a service down, a tool missing) still stops the run: no lane fixes that with code, so fix it or ask the user." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -1492,6 +1505,19 @@ export default function piTeamKit(pi: ExtensionAPI) {
         if (why) problems.push(`${task.key}: verify \`${task.verify.cmd}\` cannot run here: ${why}`);
       }
       if (problems.length) throw new Error(`Fix these in tasks, then call team_run again:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+      // Resources outside the repo (a bench, a port, a database): two runs on one of them fight, so the run holds
+      // them for as long as it goes, and it does not start when another session or a ptk job has one.
+      const holds = [...new Set([...(params.holds ?? []), ...tasks.flatMap((task) => task.holds ?? [])].map((h) => String(h).trim()).filter(Boolean))];
+      if (holds.length) {
+        const bad = holds.filter((h) => !RESOURCE_NAME.test(h));
+        if (bad.length) throw new Error(`Not a resource name: ${bad.join(", ")}. Use "kind:name" (bench:158, port:8080, repo:D:/dev/x) and a trailing * for a whole group (bench:*).`);
+        const taken = resourceLeaseConflicts(liveLeases(), lb.owner, holds);
+        if (taken.length)
+          throw new Error(
+            `These resources are already in use, so this run would fight over them:\n${taken.map((l) => `- ${l.lead} holds ${(l.resources ?? []).join(", ")} (${l.reason || "no reason given"})`).join("\n")}\n` +
+              "Wait for them, or use others. `ptk leads` (or `ptk job ls`) shows who holds what.",
+          );
+      }
       const warnings = taskWarnings(tasks);
       const gate = (params.gate ?? t.gate ?? "").trim() || envFor(root)?.testCommand || "";
       // A gate that cannot even start here (python3 being a Store alias, a missing tool) would fail every lane
@@ -1548,6 +1574,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
           `Models: ${modelText}`,
           lanes.length ? `Lanes: ${lanes.map((l) => l.key + (l.after?.length ? ` (after ${l.after.join(", ")})` : "")).join(", ")}` : "Tasks: the team-planner splits the goal",
           ...(t.mergeQueue ? ["Merge queue: each lane that passes is merged at once into a run branch, one at a time, with the full gate on the combined code; a lane that needs another starts after it is merged."] : []),
+          ...(holds.length ? [`Held resources: ${holds.join(", ")} (no other session or ptk job may use them while the run goes)`] : []),
           `Up to ${t.maxParallel} workers, ${Math.round(t.maxRounds)} review round(s) max, deadline ${t.runTimeoutMin} min (${t.childTimeoutMin} min per worker run). It runs unattended after you confirm.`,
           ...warnings.map((w) => `Warning: ${w}`),
         ].join(piWebLiveness() ? "\n\n" : "\n"); // pi-web renders the dialog as markdown, where one newline is a space
@@ -1576,6 +1603,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
         laneTests: t.laneTests,
         maxLanes: t.maxParallel,
         constraints: (params.constraints ?? []).map((c) => c.trim()).filter(Boolean).slice(0, 10),
+        ...(holds.length ? { holds } : {}),
         ...(integration && t.mergeQueue ? { integration } : {}),
         ...(integration ? { baselineDir: integration.dir } : {}),
         baseline,
@@ -1584,12 +1612,35 @@ export default function piTeamKit(pi: ExtensionAPI) {
         windows: process.platform === "win32",
         broadcast: t.broadcast,
       };
-      const data = await rpc("spawn", {
-        script: buildTeamScript(plan),
-        cwd: root,
-        globalConcurrencyLimit: t.maxParallel,
-        options: { timeoutMs: t.runTimeoutMin * 60_000 },
-      });
+      // Held before the first worker starts; removed again if the run cannot start at all (releaseRun at its end).
+      const runLease = lb.name && state.config.leads.leases && holds.length
+        ? (() => {
+            try {
+              const minutes = t.runTimeoutMin + 10;
+              const lease = newResourceLease({ owner: lb.owner, lead: lb.name as string, resources: holds, reason: `team run: ${brief.goal.slice(0, 120)}` }, minutes, Date.now(), minutes);
+              writeLease(leaseDir(lb.dir), lease);
+              runResourceLeaseId = lease.id;
+              return lease;
+            } catch {
+              return undefined; // a lease is a protection, not a reason to fail a started run
+            }
+          })()
+        : undefined;
+      let data: unknown;
+      try {
+        data = await rpc("spawn", {
+          script: buildTeamScript(plan),
+          cwd: root,
+          globalConcurrencyLimit: t.maxParallel,
+          options: { timeoutMs: t.runTimeoutMin * 60_000 },
+        });
+      } catch (error) {
+        if (runLease) {
+          removeLeases(leaseDir(lb.dir), lb.owner, (l) => l.id === runLease.id);
+          if (runResourceLeaseId === runLease.id) runResourceLeaseId = undefined;
+        }
+        throw error;
+      }
       lastTeamRepo = root;
       teamRunUntil = Date.now() + (t.runTimeoutMin + 10) * 60_000;
       // Until it is integrated: this lead leaves the checkout alone, other leads are held off its files and its checkout.
@@ -1619,6 +1670,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
               `Team run started in the background: ${lanes.length ? `${lanes.length} lane(s)` : "the team-planner splits the goal first"}, up to ${t.maxParallel} at once, gate ${gate ? `\`${gate}\`` : "(none: verifier only)"}, max ${plan.maxRounds} round(s)${roles ? `, models ${roles}` : ""}.\n` +
               (laneLines.length ? `${laneLines.join("\n")}\n` : "") +
               (lanes.length && lanes.length < tasks.length ? "Tasks sharing files or depending on each other were merged into one lane.\n" : "") +
+              (holds.length ? `Held for this run: ${holds.join(", ")} (other sessions and ptk jobs asking for them are refused until it ends).\n` : "") +
               (warnings.length ? `Warnings (the run has started; redirect a worker with subagent action steer if one matters):\n${warnings.map((w) => `- ${w}`).join("\n")}\n` : "") +
               elsewhere +
               "You will be woken when it finishes. Meanwhile the fleet view shows progress; workers may ask you questions through the supervisor channel.",
@@ -2354,11 +2406,11 @@ export default function piTeamKit(pi: ExtensionAPI) {
     const rel = relative(root, abs);
     return rel && !rel.startsWith("..") && !isAbsolute(rel) ? { rel: rel.replace(/\\/g, "/"), repo: repoKey(root), root } : undefined;
   };
-  /** Leases in force, held by running leads (lib/leases.ts). */
+  /** Leases in force, held by running leads and by running ptk jobs (lib/leases.ts). */
   const liveLeases = (): Lease[] => {
     if (!state.config.leads.leases) return [];
     try {
-      return readLeases(leaseDir(lb.dir), new Set(liveCards().map((c) => c.owner)));
+      return readLeases(leaseDir(lb.dir), new Set(liveCards().map((c) => c.owner)), Date.now(), runningJobOwners());
     } catch {
       return [];
     }
@@ -2605,7 +2657,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
       label: "Leads",
       description:
         'Talk to the other lead sessions on this machine: pi sessions working on related tasks, in this repo or another. list: who is running, where, their status, claimed files, and what happened to your recent messages (read, answered). status: set the one line others see about you. send: tell another lead (or "all") what you changed; update=true asks them to check the impact and update their code, docs and status now (an idle session is woken for it); re=<id> answers a message you received (its id is shown with it). ' +
-        "claim: before changing files another lead may change too, claim them (paths, text = why, minutes): their edits of those files are refused until you release them or the claim expires. release: give claimed files back (all of them when paths is left out) as soon as you are done. " +
+        "claim: before changing files another lead may change too, claim them (paths, text = why, minutes): their edits of those files are refused until you release them or the claim expires. The same call holds resources that are not files (resources: bench:158, port:8080, repo:D:/dev/x; bench:* for a whole group): another lead, a team run or a ptk job asking for one is refused until you release it. release: give claimed files and held resources back (all of them when paths and resources are left out) as soon as you are done. " +
         "await: be told once when another lead (to) finishes its current work and goes idle, instead of asking it repeatedly. " +
         "task: put a task of yours on the board (text = the task, after = ids of other leads' tasks it waits for): when what it waits for is done, you are told at once. done: mark your task done (id, text = what was done); leads whose tasks waited for it are told and woken.",
       promptSnippet: "See the other lead sessions, claim files, share tasks that wait on each other, and tell them what you changed",
@@ -2616,6 +2668,7 @@ export default function piTeamKit(pi: ExtensionAPI) {
         after: Type.Optional(Type.Array(Type.String(), { description: "task: ids of tasks (any lead's, from leads list) this one waits for" })),
         text: Type.Optional(Type.String({ description: "status: your new one-line status. send: what changed and where, in one or two lines. claim: why, in a few words" })),
         paths: Type.Optional(Type.Array(Type.String(), { description: "claim/release: files or globs, relative to the repository root (or absolute)" })),
+        resources: Type.Optional(Type.Array(Type.String(), { description: "claim/release: resources that are not files, held for everyone on this machine: bench:158, port:8080, repo:D:/dev/x, and bench:* for a whole group" })),
         minutes: Type.Optional(Type.Number({ description: `claim: how long, default ${DEFAULT_LEASE_MIN}, at most ${MAX_LEASE_MIN}` })),
         repo: Type.Optional(Type.String({ description: "claim/release: the repository, when this session runs outside it" })),
         to: Type.Optional(Type.String({ description: 'send: a lead name from list, or "all"' })),
@@ -2627,7 +2680,11 @@ export default function piTeamKit(pi: ExtensionAPI) {
         const now = Date.now();
         if (params.action === "list") {
           const leases = liveLeases();
-          const claims = leases.length ? `\n\nClaimed files (edits by other leads are refused):\n${leases.map((l) => `- ${formatLease(l)}${l.owner === lb.owner ? " (yours)" : ""}`).join("\n")}` : "";
+          const fileLeases = leases.filter((l) => l.kind !== "resource");
+          const resourceLeases = leases.filter((l) => l.kind === "resource");
+          const claims =
+            (fileLeases.length ? `\n\nClaimed files (edits by other leads are refused):\n${fileLeases.map((l) => `- ${formatLease(l)}${l.owner === lb.owner ? " (yours)" : ""}`).join("\n")}` : "") +
+            (resourceLeases.length ? `\n\nHeld resources (a bench, a port, a database: nobody else on this machine may use them):\n${resourceLeases.map((l) => `- ${formatLease(l)}${l.owner === lb.owner ? " (yours)" : ""}`).join("\n")}` : "");
           const tasks = readTasks(lb.dir);
           return text(
             `${formatBoard(liveCards(), lb.name, now, homedir())}${claims}${tasks.length ? `\n\nTasks (ready = waits for nothing open):\n${formatTasks(tasks, lb.name)}` : ""}\n\nYour recent messages:\n${formatReceipts(sentReceipts(lb.dir, lb.name, 8), now)}\n\nRecent messages on the board:\n${formatLog(readLog(lb.dir, 8), lb.name)}`,
@@ -2681,9 +2738,33 @@ export default function piTeamKit(pi: ExtensionAPI) {
             return isAbsolute(raw) ? relative(root, raw).replace(/\\/g, "/") : raw;
           });
           const dir = leaseDir(lb.dir);
+          const resources = (params.resources ?? []).map((r) => r.trim()).filter(Boolean);
           if (params.action === "release") {
-            const n = removeLeases(dir, lb.owner, (l) => l.kind === "claim" && l.repo === key && (!rels.length || l.paths.some((a) => rels.some((b) => patternsOverlap(a, b)))));
-            return text(n ? `Released ${n} claim(s) in ${root}.` : "You hold no matching claim.");
+            const n = rels.length || !resources.length ? removeLeases(dir, lb.owner, (l) => l.kind === "claim" && l.repo === key && (!rels.length || l.paths.some((a) => rels.some((b) => patternsOverlap(a, b))))) : 0;
+            // Resources: the named ones, or all of them when nothing is named. A running team run's own lease stays:
+            // the run needs it until it ends (releaseRun takes it back).
+            const held = (l: Lease) =>
+              l.kind === "resource" && l.id !== runResourceLeaseId && (!resources.length || (l.resources ?? []).some((r) => resources.some((w) => resourceConflicts(r, w))));
+            const m = resources.length || !rels.length ? removeLeases(dir, lb.owner, held) : 0;
+            return text(n || m ? `Released ${n} claim(s) and ${m} held resource(s) in ${root}.` : "You hold no matching claim.");
+          }
+          if (resources.length) {
+            if (rels.length) throw new Error("Hold files and resources in two calls: paths first, then resources. One call with both would silently drop one of them.");
+            const bad = resources.filter((r) => !RESOURCE_NAME.test(r));
+            if (bad.length) throw new Error(`Not a resource name: ${bad.join(", ")}. Use "kind:name" (bench:158, port:8080, repo:D:/dev/x) and a trailing * for a whole group (bench:*).`);
+            const held = resourceLeaseConflicts(liveLeases(), lb.owner, resources);
+            if (held.length)
+              throw new Error(`Already held by someone else:\n${held.map((l) => `- ${formatLease(l)}`).join("\n")}\nAsk the holder with leads send (update=true) to release it, or wait.`);
+            const minutes = Math.max(1, Math.min(MAX_LEASE_MIN, Math.round(params.minutes ?? DEFAULT_RESOURCE_LEASE_MIN)));
+            const lease = newResourceLease({ owner: lb.owner, lead: lb.name, resources, reason: (params.text ?? "").trim().slice(0, 200) }, minutes, now, MAX_LEASE_MIN);
+            writeLease(dir, lease);
+            // Two holders at the same moment: the earlier one wins, the later one takes its own back.
+            const raced = resourceLeaseConflicts(liveLeases(), lb.owner, resources).filter((l) => l.at < lease.at || (l.at === lease.at && l.id < lease.id));
+            if (raced.length) {
+              removeLeases(dir, lb.owner, (l) => l.id === lease.id);
+              throw new Error(`Held by someone else a moment earlier:\n${raced.map((l) => `- ${formatLease(l)}`).join("\n")}\nAsk them with leads send (update=true) to release it, or wait.`);
+            }
+            return text(`Held ${resources.join(", ")} for ${minutes} minutes. Nobody else on this machine (another lead, a team run, a ptk job) can use them until you release them (leads release) or they expire: release them as soon as you are done.`);
           }
           const lease = newLease({ owner: lb.owner, lead: lb.name, repo: key, paths: rels, reason: (params.text ?? "").trim().slice(0, 200), kind: "claim" }, params.minutes ?? DEFAULT_LEASE_MIN, now);
           const conflictMsg = (held: Lease[]) => `Already claimed by another lead:\n${held.map((l) => `- ${formatLease(l)}`).join("\n")}\nAsk them with leads send (update=true) to release those files or to make your change.`;

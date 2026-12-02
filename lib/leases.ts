@@ -2,6 +2,9 @@
 // lead's edit/write of those files is refused (not only announced), with who holds them and why. A team run claims
 // its lanes' files for the lead that started it, and its checkout as a whole: workers that start later branch from
 // that checkout and the result is applied onto it, so it must stay clean until the run is integrated.
+// The same files hold the resources that are not files (kind "resource"): a bench, a port, a database, a worktree.
+// A resource lease is taken by `ptk job --hold`, by `team_run`'s own `holds`, or by `leads claim`;
+// the same names collide (bench:158 with bench:158, and bench:* with every bench), and the holder's death ends it.
 // Plain files next to the lead board, one per lease, each written and removed only by its owner:
 //   <board>/leases/<owner>-<id>.json
 // A lease counts while it has not expired and its owner's card on the board is fresh (the session is running).
@@ -10,11 +13,14 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ownsPath } from "./progress.ts";
-import { normalizePath, pathKey, patternsOverlap } from "./team.ts";
+import { normalizePath, pathKey, patternsOverlap, RESOURCE_NAME, resourceConflicts } from "./team.ts";
 
 export const DEFAULT_LEASE_MIN = 60;
 export const MAX_LEASE_MIN = 480;
 export const MAX_LEASE_PATHS = 50;
+export const MAX_LEASE_RESOURCES = 20;
+/** How long a resource lease lasts when nothing says otherwise. */
+export const DEFAULT_RESOURCE_LEASE_MIN = 60;
 
 export interface Lease {
   id: string;
@@ -24,14 +30,16 @@ export interface Lease {
   lead: string;
   /** Repository key (git common dir), equal for every checkout and worktree of one repo. */
   repo: string;
-  /** Repo-relative paths or globs; ["**"] = every file. */
+  /** Repo-relative paths or globs; ["**"] = every file. Empty for a resource lease. */
   paths: string[];
+  /** Resources held instead of files (kind "resource"): "bench:158", "port:8080", "repo:D:/dev/x". */
+  resources?: string[];
   /** Only edits inside this checkout (pathKey of its root) are held; absent = every checkout of the repo. */
   checkout?: string;
   reason: string;
   at: string;
   until: string;
-  kind: "claim" | "team-run";
+  kind: "claim" | "team-run" | "resource";
 }
 
 export const leaseDir = (boardDir: string) => join(boardDir, "leases");
@@ -45,6 +53,39 @@ export function newLease(l: Omit<Lease, "id" | "at" | "until">, minutes: number,
   if (!paths.length) throw new Error("name the files to claim (paths relative to the repo root, globs allowed)");
   for (const p of paths) if (p.startsWith("/") || /^[A-Za-z]:/.test(p) || p.split("/").includes("..")) throw new Error(`"${p}" must be relative to the repo root`);
   return { ...l, paths, id: randomBytes(4).toString("hex"), at: new Date(now).toISOString(), until: new Date(now + m * 60_000).toISOString() };
+}
+
+/**
+ * Two resource names hold each other when they are the same, or when one of them is a group
+ * ("bench:*" holds every bench). Nothing else: two different benches do not collide.
+ * The rule itself lives with the other name matching in lib/team.ts (resourceConflicts).
+ */
+export { resourceConflicts };
+
+/** A lease on things that are not files: a bench, a port, a database, a worktree. */
+export function newResourceLease(l: { owner: string; lead: string; resources: string[]; reason: string }, minutes = DEFAULT_RESOURCE_LEASE_MIN, now = Date.now(), max = MAX_LEASE_MIN): Lease {
+  const resources = [...new Set((l.resources ?? []).map((r) => String(r).trim()).filter(Boolean))].slice(0, MAX_LEASE_RESOURCES);
+  if (!resources.length) throw new Error("name the resources to hold (bench:158, port:8080, repo:D:/dev/x)");
+  for (const r of resources)
+    if (!RESOURCE_NAME.test(r)) throw new Error(`"${r}" is not a resource name: use "kind:name" (letters, digits, . _ -) and a trailing * for a whole group (bench:*)`);
+  const m = Math.max(1, Math.min(max, Math.round(Number(minutes) || DEFAULT_RESOURCE_LEASE_MIN)));
+  return {
+    id: randomBytes(4).toString("hex"),
+    owner: l.owner,
+    lead: l.lead,
+    repo: "",
+    paths: [],
+    resources,
+    reason: l.reason ?? "",
+    at: new Date(now).toISOString(),
+    until: new Date(now + m * 60_000).toISOString(),
+    kind: "resource",
+  };
+}
+
+/** Other holders' resource leases that collide with the resources wanted now. */
+export function resourceLeaseConflicts(leases: Lease[], owner: string, resources: string[]): Lease[] {
+  return leases.filter((l) => l.owner !== owner && l.kind === "resource" && (l.resources ?? []).some((held) => resources.some((want) => resourceConflicts(held, want))));
 }
 
 export function writeLease(dir: string, lease: Lease): void {
@@ -61,7 +102,7 @@ const str = (v: unknown): v is string => typeof v === "string";
  * Leases in force: not expired, held by a running session (`alive` owner ids). Expired lease files older than an
  * hour are removed on the way (anyone may: an expired lease holds nothing).
  */
-export function readLeases(dir: string, alive: Set<string>, now = Date.now()): Lease[] {
+export function readLeases(dir: string, alive: Set<string>, now = Date.now(), alsoAlive: Set<string> = new Set()): Lease[] {
   if (!existsSync(dir)) return [];
   const out: Lease[] = [];
   for (const f of readdirSync(dir)) {
@@ -78,7 +119,7 @@ export function readLeases(dir: string, alive: Set<string>, now = Date.now()): L
       if (now - until > 3_600_000) rmSync(join(dir, f), { force: true });
       continue;
     }
-    if (!alive.has(l.owner)) continue;
+    if (!alive.has(l.owner) && !alsoAlive.has(l.owner)) continue;
     // One malformed file must not take the others down with it: every field is checked or defaulted.
     out.push({
       id: l.id,
@@ -87,10 +128,11 @@ export function readLeases(dir: string, alive: Set<string>, now = Date.now()): L
       until: l.until,
       at: str(l.at) ? l.at : l.until,
       paths: l.paths.filter(str),
+      resources: Array.isArray(l.resources) ? l.resources.filter(str) : undefined,
       checkout: str(l.checkout) ? l.checkout : undefined,
       lead: str(l.lead) ? l.lead : "?",
       reason: str(l.reason) ? l.reason : "",
-      kind: l.kind === "team-run" ? "team-run" : "claim",
+      kind: l.kind === "team-run" ? "team-run" : l.kind === "resource" ? "resource" : "claim",
     });
   }
   return out.sort((a, b) => a.at.localeCompare(b.at));
@@ -147,6 +189,7 @@ const hhmm = (iso: string) => {
 };
 
 export function formatLease(l: Lease): string {
+  if (l.kind === "resource") return `${l.lead}: ${(l.resources ?? []).join(", ")}, until ${hhmm(l.until)}${l.reason ? ` - ${l.reason}` : ""}`;
   const what = l.paths.length > 6 ? `${l.paths.slice(0, 6).join(", ")} and ${l.paths.length - 6} more` : l.paths.join(", ");
   return `${l.lead}${l.kind === "team-run" ? " (team run)" : ""}: ${l.paths[0] === "**" ? "every file" : what}${l.checkout ? " in its checkout" : ""}, until ${hhmm(l.until)}${l.reason ? ` - ${l.reason}` : ""}`;
 }
